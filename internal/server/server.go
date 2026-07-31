@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/openfga/language/pkg/go/transformer"
 )
 
 const (
@@ -24,6 +26,16 @@ const (
 type config struct {
 	APIURL, StoreID, Token, Addr string
 	PageSize                     int
+}
+
+type store struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type storeListResponse struct {
+	Stores []store `json:"stores"`
 }
 
 type tuple struct {
@@ -102,6 +114,11 @@ type pageData struct {
 	PageSize               int
 	CSS                    template.CSS
 	JS                     template.JS
+	Stores                 []store
+	SelectedStoreID        string
+	StoreName              string
+	ModelDSL               string
+	TupleJSON              string
 }
 
 type app struct {
@@ -127,12 +144,14 @@ func Run(addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.handle)
 	mux.HandleFunc("/check", server.handleCheck)
+	mux.HandleFunc("/stores", server.handleStores)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	log.Printf("FGA Lens listening on http://%s", cfg.Addr)
 	httpServer := &http.Server{Addr: cfg.Addr, Handler: logRequests(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+
 	return httpServer.ListenAndServe()
 }
 
@@ -147,6 +166,20 @@ func (a *app) handleCheck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	stores, err := a.listStoresForRequest(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	selected, ok := selectStore(r, stores, a.cfg.StoreID)
+	if !ok {
+		http.Error(w, "no Store is available", http.StatusBadRequest)
+		return
+	}
+
+	r = r.WithContext(context.WithValue(r.Context(), storeContextKey{}, selected))
 
 	key := tuple{User: r.FormValue("user"), Relation: r.FormValue("relation"), Object: r.FormValue("object")}
 	if key.User == "" || key.Relation == "" || key.Object == "" {
@@ -167,7 +200,7 @@ func (a *app) handleCheck(w http.ResponseWriter, r *http.Request) {
 		if marshalErr != nil {
 			err = marshalErr
 		} else {
-			err = a.request(r.Context(), http.MethodPost, "/stores/"+url.PathEscape(a.cfg.StoreID)+"/check", bytes.NewReader(body), &result)
+			err = a.request(r.Context(), http.MethodPost, "/stores/"+url.PathEscape(storeID(r.Context(), a.cfg.StoreID))+"/check", bytes.NewReader(body), &result)
 			if err == nil {
 				if result.Allowed {
 					result.Paths, err = a.expandPaths(r.Context(), model.ID, key)
@@ -273,7 +306,7 @@ func (a *app) expandPaths(ctx context.Context, modelID string, key tuple) ([]str
 	}
 
 	var response expandResponse
-	if err := a.request(ctx, http.MethodPost, "/stores/"+url.PathEscape(a.cfg.StoreID)+"/expand", bytes.NewReader(payload), &response); err != nil {
+	if err := a.request(ctx, http.MethodPost, "/stores/"+url.PathEscape(storeID(ctx, a.cfg.StoreID))+"/expand", bytes.NewReader(payload), &response); err != nil {
 		return nil, err
 	}
 
@@ -357,7 +390,7 @@ func (a *app) readExpandTree(ctx context.Context, modelID, object, relation stri
 	}
 
 	var response expandResponse
-	if err := a.request(ctx, http.MethodPost, "/stores/"+url.PathEscape(a.cfg.StoreID)+"/expand", bytes.NewReader(payload), &response); err != nil {
+	if err := a.request(ctx, http.MethodPost, "/stores/"+url.PathEscape(storeID(ctx, a.cfg.StoreID))+"/expand", bytes.NewReader(payload), &response); err != nil {
 		return nil, err
 	}
 
@@ -442,7 +475,7 @@ func collectExpandBranches(value any, prefix []string) []expandBranch {
 }
 
 func (c config) validate() error {
-	for name, value := range map[string]string{"OPENFGA_API_URL": c.APIURL, "OPENFGA_STORE_ID": c.StoreID, "OPENFGA_AUTH_TOKEN": c.Token} {
+	for name, value := range map[string]string{"OPENFGA_API_URL": c.APIURL, "OPENFGA_AUTH_TOKEN": c.Token} {
 		if value == "" {
 			return fmt.Errorf("%s is required", name)
 		}
@@ -455,6 +488,180 @@ func (c config) validate() error {
 	return nil
 }
 
+type storeContextKey struct{}
+
+func storeID(ctx context.Context, fallback string) string {
+	if value, ok := ctx.Value(storeContextKey{}).(string); ok {
+		return value
+	}
+
+	return fallback
+}
+
+func (a *app) listStores(ctx context.Context) ([]store, error) {
+	var out storeListResponse
+	if err := a.request(ctx, http.MethodGet, "/stores?page_size=100", nil, &out); err != nil {
+		return nil, err
+	}
+
+	sort.Slice(out.Stores, func(i, j int) bool { return out.Stores[i].Name < out.Stores[j].Name })
+
+	return out.Stores, nil
+}
+
+func (a *app) listStoresForRequest(r *http.Request) ([]store, error) {
+	stores, err := a.listStores(r.Context())
+	if err != nil {
+		return nil, err
+	}
+
+	candidate := a.cfg.StoreID
+	if cookie, cookieErr := r.Cookie("fgalens.store"); cookieErr == nil && cookie.Value != "" {
+		candidate = cookie.Value
+	}
+
+	for _, item := range stores {
+		if item.ID == candidate {
+			return stores, nil
+		}
+	}
+
+	if candidate == "" {
+		return stores, nil
+	}
+
+	var item store
+	if err := a.request(r.Context(), http.MethodGet, "/stores/"+url.PathEscape(candidate), nil, &item); err == nil && item.ID != "" {
+		stores = append(stores, item)
+	}
+
+	return stores, nil
+}
+
+func selectStore(r *http.Request, stores []store, configured string) (string, bool) {
+	valid := func(id string) bool {
+		for _, item := range stores {
+			if item.ID == id {
+				return true
+			}
+		}
+
+		return false
+	}
+	if cookie, err := r.Cookie("fgalens.store"); err == nil && valid(cookie.Value) {
+		return cookie.Value, true
+	}
+
+	if valid(configured) {
+		return configured, true
+	}
+
+	if len(stores) > 0 {
+		return stores[0].ID, true
+	}
+
+	return "", false
+}
+
+func setStoreCookie(w http.ResponseWriter, r *http.Request, id string) {
+	//nolint:gosec // Secure is conditional because FGA Lens supports local HTTP and HTTPS deployments.
+	http.SetCookie(w, &http.Cookie{Name: "fgalens.store", Value: id, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteLaxMode})
+}
+
+//nolint:cyclop // This handler dispatches the four independent Store lifecycle actions.
+func (a *app) handleStores(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	action := r.FormValue("action")
+	ctx := r.Context()
+
+	switch action {
+	case "select-store":
+		id := strings.TrimSpace(r.FormValue("id"))
+		if id == "" {
+			http.Error(w, "Store ID is required", http.StatusBadRequest)
+			return
+		}
+
+		stores, err := a.listStores(ctx)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+
+		valid := false
+		for _, item := range stores {
+			valid = valid || item.ID == id
+		}
+
+		if !valid {
+			http.Error(w, "Store not found", http.StatusBadRequest)
+			return
+		}
+
+		setStoreCookie(w, r, id)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	case "create-store":
+		name := strings.TrimSpace(r.FormValue("name"))
+		if name == "" {
+			http.Error(w, "Store name is required", http.StatusBadRequest)
+			return
+		}
+
+		body, _ := json.Marshal(map[string]string{"name": name})
+
+		var created store
+		if err := a.request(ctx, http.MethodPost, "/stores", bytes.NewReader(body), &created); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+
+		setStoreCookie(w, r, created.ID)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	case "delete-store":
+		id := strings.TrimSpace(r.FormValue("id"))
+		if id == "" {
+			http.Error(w, "Store ID is required", http.StatusBadRequest)
+			return
+		}
+
+		if err := a.request(ctx, http.MethodDelete, "/stores/"+url.PathEscape(id), nil, nil); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+
+		stores, err := a.listStores(ctx)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+
+		selected, _ := selectStore(r, stores, a.cfg.StoreID)
+		if selected == id {
+			if len(stores) > 0 {
+				selected = stores[0].ID
+				setStoreCookie(w, r, selected)
+			} else {
+				//nolint:gosec // Secure is conditional because FGA Lens supports local HTTP and HTTPS deployments.
+				http.SetCookie(w, &http.Cookie{Name: "fgalens.store", Value: "", Path: "/", MaxAge: -1, Secure: r.TLS != nil, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+			}
+		}
+
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	default:
+		http.Error(w, "unknown store action", http.StatusBadRequest)
+	}
+}
+
+//nolint:cyclop // Page loading, mutation dispatch, and error rendering share one HTML response.
 func (a *app) handle(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -471,18 +678,59 @@ func (a *app) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data := pageData{Config: a.cfg, PageSize: defaultPageSize, Object: r.FormValue("object"), Relation: r.FormValue("relation"), User: r.FormValue("user"), UpdatedAt: time.Now().Format("2006-01-02 15:04:05"), CSS: safeCSS(), JS: safeJS()}
-	t := tuple{Object: data.Object, Relation: data.Relation, User: data.User}
+	stores, storesErr := a.listStoresForRequest(r)
 
-	model, err := a.latestModel(r.Context())
-	if err == nil {
-		data.Model = buildModelData(model)
-		data.ModelJSON = jsonTemplate(data.Model)
-		data.Tuples, data.ContinuationToken, err = a.readTuples(r.Context(), t, "", model.TypeDefinitions)
-		data.TuplesJSON = jsonTemplate(data.Tuples)
+	selected, hasStore := selectStore(r, stores, a.cfg.StoreID)
+	if selected != "" {
+		r = r.WithContext(context.WithValue(r.Context(), storeContextKey{}, selected))
 	}
 
-	if err != nil {
+	if r.Method == http.MethodPost {
+		if err := a.handleMutation(w, r, selected, hasStore); err != nil {
+			storesErr = err
+		}
+
+		if storesErr == nil {
+			return
+		}
+	}
+
+	data := pageData{Config: a.cfg, PageSize: defaultPageSize, Object: r.FormValue("object"), Relation: r.FormValue("relation"), User: r.FormValue("user"), UpdatedAt: time.Now().Format("2006-01-02 15:04:05"), CSS: safeCSS(), JS: safeJS()}
+	data.Stores, data.SelectedStoreID = stores, selected
+	data.StoreName = r.FormValue("store_name")
+	data.ModelDSL = r.FormValue("model_dsl")
+
+	data.TupleJSON = r.FormValue("tuple_json")
+	if data.ModelDSL == "" {
+		data.ModelDSL = demoModelDSL
+	}
+
+	if data.TupleJSON == "" {
+		data.TupleJSON = demoTupleJSON
+	}
+
+	t := tuple{Object: data.Object, Relation: data.Relation, User: data.User}
+
+	var err error
+
+	if hasStore {
+		model, modelErr := a.latestModel(r.Context())
+
+		err = modelErr
+		if err == nil {
+			data.Model = buildModelData(model)
+			data.ModelJSON = jsonTemplate(data.Model)
+			data.Tuples, data.ContinuationToken, err = a.readTuples(r.Context(), t, "", model.TypeDefinitions)
+			data.TuplesJSON = jsonTemplate(data.Tuples)
+		}
+	}
+
+	switch {
+	case storesErr != nil:
+		data.Error = storesErr.Error()
+	case !hasStore:
+		data.Error = "OpenFGA has no Store; create one to begin"
+	case err != nil:
 		data.Error = err.Error()
 	}
 
@@ -498,6 +746,101 @@ func (a *app) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+//nolint:cyclop // Each mutation action maps directly to one OpenFGA operation.
+func (a *app) handleMutation(w http.ResponseWriter, r *http.Request, selected string, hasStore bool) error {
+	if !hasStore {
+		return fmt.Errorf("select or create a Store before changing its data")
+	}
+
+	ctx := r.Context()
+	switch r.FormValue("action") {
+	case "create-model":
+		dsl := strings.TrimSpace(r.FormValue("model_dsl"))
+		if dsl == "" {
+			return fmt.Errorf("model DSL is required")
+		}
+
+		modelJSON, err := transformer.TransformDSLToJSON(dsl)
+		if err != nil {
+			return fmt.Errorf("invalid Model DSL: %w", err)
+		}
+
+		var body json.RawMessage = []byte(modelJSON)
+		if err := a.request(ctx, http.MethodPost, "/stores/"+url.PathEscape(selected)+"/authorization-models", bytes.NewReader(body), nil); err != nil {
+			return err
+		}
+	case "add-tuple":
+		keys := []tuple{{User: r.FormValue("user"), Relation: r.FormValue("relation"), Object: r.FormValue("object")}}
+		if err := validateTuples(keys); err != nil {
+			return err
+		}
+
+		if err := a.writeTuples(ctx, selected, keys, nil); err != nil {
+			return err
+		}
+	case "add-tuples":
+		var keys []tuple
+		if err := json.Unmarshal([]byte(r.FormValue("tuple_json")), &keys); err != nil {
+			return fmt.Errorf("invalid tuple JSON: %w", err)
+		}
+
+		if err := validateTuples(keys); err != nil {
+			return err
+		}
+
+		if err := a.writeTuples(ctx, selected, keys, nil); err != nil {
+			return err
+		}
+	case "delete-tuple":
+		key := tuple{User: r.FormValue("user"), Relation: r.FormValue("relation"), Object: r.FormValue("object")}
+		if err := validateTuples([]tuple{key}); err != nil {
+			return err
+		}
+
+		if err := a.writeTuples(ctx, selected, nil, []tuple{key}); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown action")
+	}
+
+	http.Redirect(w, r, "/?"+values(pageData{Object: r.FormValue("object"), Relation: r.FormValue("relation"), User: r.FormValue("user")}), http.StatusSeeOther)
+
+	return nil
+}
+
+func validateTuples(keys []tuple) error {
+	if len(keys) == 0 {
+		return fmt.Errorf("at least one tuple is required")
+	}
+
+	for _, key := range keys {
+		if strings.TrimSpace(key.User) == "" || strings.TrimSpace(key.Relation) == "" || strings.TrimSpace(key.Object) == "" {
+			return fmt.Errorf("tuple user, relation, and object are required")
+		}
+	}
+
+	return nil
+}
+
+func (a *app) writeTuples(ctx context.Context, selected string, writes, deletes []tuple) error {
+	body := map[string]any{}
+	if len(writes) > 0 {
+		body["writes"] = map[string]any{"tuple_keys": writes}
+	}
+
+	if len(deletes) > 0 {
+		body["deletes"] = map[string]any{"tuple_keys": deletes}
+	}
+
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+
+	return a.request(ctx, http.MethodPost, "/stores/"+url.PathEscape(selected)+"/write", bytes.NewReader(payload), nil)
+}
+
 func values(d pageData) string {
 	v := url.Values{}
 	v.Set("object", d.Object)
@@ -510,7 +853,7 @@ func values(d pageData) string {
 func (a *app) latestModel(ctx context.Context) (authorizationModel, error) {
 	var out modelListResponse
 
-	err := a.request(ctx, http.MethodGet, "/stores/"+url.PathEscape(a.cfg.StoreID)+"/authorization-models?page_size=100", nil, &out)
+	err := a.request(ctx, http.MethodGet, "/stores/"+url.PathEscape(storeID(ctx, a.cfg.StoreID))+"/authorization-models?page_size=100", nil, &out)
 	if err != nil {
 		return authorizationModel{}, err
 	}
@@ -528,7 +871,7 @@ func (a *app) latestModel(ctx context.Context) (authorizationModel, error) {
 
 	var detail modelResponse
 
-	err = a.request(ctx, http.MethodGet, "/stores/"+url.PathEscape(a.cfg.StoreID)+"/authorization-models/"+url.PathEscape(latest.ID), nil, &detail)
+	err = a.request(ctx, http.MethodGet, "/stores/"+url.PathEscape(storeID(ctx, a.cfg.StoreID))+"/authorization-models/"+url.PathEscape(latest.ID), nil, &detail)
 	if err != nil {
 		return authorizationModel{}, err
 	}
@@ -542,6 +885,7 @@ func (a *app) readTuples(ctx context.Context, filter tuple, continuation string,
 		items, err := a.readTuplesForUserGraph(ctx, filter.User)
 		return items, "", err
 	}
+
 	if filter.Object != "" && filter.User == "" && filter.Relation == "" {
 		items, err := a.readTuplesForObjectGraph(ctx, filter.Object)
 		return items, "", err
@@ -649,6 +993,7 @@ func (a *app) readTuplesForObjectGraph(ctx context.Context, object string) ([]tu
 
 	seenNodes := map[string]bool{object: true}
 	seenTuples := make(map[int]bool)
+
 	queue := []string{object}
 	for len(queue) > 0 {
 		node := queue[0]
@@ -665,6 +1010,7 @@ func (a *app) readTuplesForObjectGraph(ctx context.Context, object string) ([]tu
 			}
 
 			enqueue(item.User)
+
 			if hash := strings.IndexByte(item.User, '#'); hash > 0 {
 				// A userset is backed by tuples for its base object. Follow
 				// that base as well so the graph remains connected upstream.
@@ -731,7 +1077,7 @@ func (a *app) readTuplePage(ctx context.Context, key map[string]string, continua
 	}
 
 	var out readResponse
-	if err = a.request(ctx, http.MethodPost, "/stores/"+url.PathEscape(a.cfg.StoreID)+"/read", bytes.NewReader(payload), &out); err != nil {
+	if err = a.request(ctx, http.MethodPost, "/stores/"+url.PathEscape(storeID(ctx, a.cfg.StoreID))+"/read", bytes.NewReader(payload), &out); err != nil {
 		return nil, "", err
 	}
 
@@ -744,6 +1090,7 @@ func (a *app) readTuplePage(ctx context.Context, key map[string]string, continua
 }
 
 func (a *app) request(ctx context.Context, method, path string, body io.Reader, out any) error {
+	//nolint:gosec // APIURL is explicit administrator configuration for the OpenFGA endpoint.
 	req, err := http.NewRequestWithContext(ctx, method, a.cfg.APIURL+path, body)
 	if err != nil {
 		return err
@@ -753,6 +1100,7 @@ func (a *app) request(ctx context.Context, method, path string, body io.Reader, 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
 
+	//nolint:gosec // The client only sends requests created from the configured OpenFGA endpoint.
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("OpenFGA request failed: %w", err)
@@ -762,6 +1110,10 @@ func (a *app) request(ctx context.Context, method, path string, body io.Reader, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("OpenFGA returned %s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+
+	if out == nil {
+		return nil
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
@@ -953,10 +1305,10 @@ func stringValue(value any) string {
 	return ""
 }
 
-func safeCSS() template.CSS { return template.CSS(pageCSS) } //nolint:gosec // pageCSS is a built-in constant.
+func safeCSS() template.CSS { return template.CSS(pageCSS + pageAdminCSS) } //nolint:gosec // pageCSS is a built-in constant.
 
 func safeJS() template.JS {
-	script := pageJS + dynamicJS + checkHighlightJS + checkRegionJS + pagePersistJS + layoutControlJS + checkJS + checkPanelJS + checkPersistJS + tableSortJS + languageJS
+	script := pageJS + dynamicJS + checkHighlightJS + checkRegionJS + pagePersistJS + adminJS + layoutControlJS + checkJS + checkPanelJS + checkPersistJS + tableSortJS + languageJS
 	// User/object positions are contextual in OpenFGA, so node colors must not imply a type.
 	script = strings.ReplaceAll(script, "const color=n.kind==='user'?'#2f7df6':n.kind==='object'?'#f08a55':'#8d67d8';", "const color='#6f7d87';")
 	script = strings.ReplaceAll(script, ";(()=>{const key='fgalens.viewMode'", `;(()=>{const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const key='fgalens.viewMode'`)
@@ -1009,16 +1361,53 @@ func logRequests(next http.Handler) http.Handler {
 
 const legendHTML = `<div class="legend"><b>表示モード</b><span><i class="blue"></i>tuple の主体 → 対象</span><span><i class="orange"></i>対象間の継承</span><span><i class="purple"></i>要素分解</span></div>`
 
+const demoModelDSL = `model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user]
+
+type folder
+  relations
+    define viewer: [user, group#member]
+    define parent: [folder]
+
+type document
+  relations
+    define parent: [folder]
+    define viewer: [user, group#member] or viewer from parent
+    define editor: [user]`
+
+const demoTupleJSON = `[
+  {"user":"user:alice","relation":"member","object":"group:engineering"},
+  {"user":"user:bob","relation":"member","object":"group:engineering"},
+  {"user":"group:engineering#member","relation":"viewer","object":"folder:platform"},
+  {"user":"folder:root","relation":"parent","object":"folder:platform"},
+  {"user":"folder:platform","relation":"parent","object":"document:design"},
+  {"user":"user:alice","relation":"viewer","object":"document:design"},
+  {"user":"user:carol","relation":"editor","object":"document:design"},
+  {"user":"folder:product","relation":"parent","object":"document:roadmap"},
+  {"user":"user:dave","relation":"editor","object":"document:roadmap"}
+]`
+
 const pageTemplateText = `{{define "page"}}
 <!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FGA Lens</title><style>{{.CSS}}</style></head><body>
-<header><div class="brand">✳ <strong>FGA LENS</strong></div><div class="status">OpenFGA / 最新モデル</div><a class="button dark" href="{{.RefreshURL}}">↻ Refresh</a></header>
-<main><aside><div class="eyebrow">OPENFGA TUPLES</div><h1>認可関係を<br><span>可視化</span></h1><p class="muted">OpenFGA Store の tuple と最新 authorization model を読み込みます。</p><form method="get" action="/" id="filters"><label>Object<input name="object" value="{{.Object}}" placeholder="document:report"></label><label>Relation<input name="relation" value="{{.Relation}}" placeholder="viewer"></label><label>User<input name="user" value="{{.User}}" placeholder="user:alice / group:admins#member"></label><button class="button primary" type="submit">検索して表示 →</button></form><div class="settings"><b>自動更新</b><select id="refresh"><option value="0">無効</option><option value="10">10秒</option><option value="30" selected>30秒</option><option value="60">60秒</option></select></div><div class="legend"><b>表示モード</b><span><i class="blue"></i>tuple の主体 → 対象</span><span><i class="orange"></i>対象間の継承</span><span><i class="purple"></i>要素分解</span></div></aside><section class="content"><div class="heading"><div><div class="eyebrow">VISUAL MAP / RELATIONSHIP GRAPH</div><h2>アクセスの流れを見る</h2></div><div class="exports"><button class="button" id="svg">SVG</button><button class="button" id="png">PNG</button></div></div>{{if .Error}}<div class="error">{{.Error}}<span>前回の結果がある場合は、そのまま保持されます。</span></div>{{end}}<div class="stats"><div><small>TUPLES</small><strong>{{len .Tuples}}</strong></div><div><small>MODEL TYPES</small><strong>{{len .Model.Types}}</strong></div><div><small>MODEL RELATIONS</small><strong>{{len .Model.Relations}}</strong></div></div><div class="tabs"><button data-mode="tuple" class="active">主体 → 対象</button><button data-mode="model">継承モデル</button><button data-mode="parts">要素分解</button><button data-mode="all">統合ビュー</button></div><div class="card"><div class="card-head"><b id="summary">{{len .Tuples}} 件の tuple</b><span>更新: {{.UpdatedAt}}</span></div><div id="graph" class="graph"><div class="empty" id="empty">データがありません</div></div><div class="card-foot">モデル: {{.Model.ID}} · schema {{.Model.Schema}} · 最大 {{.PageSize}} 件</div></div><div class="below"><div class="card table-card"><div class="card-head"><b>取得した tuple</b>{{if .ContinuationToken}}<a href="{{.NextURL}}">次の {{.PageSize}} 件 →</a>{{end}}</div><table><thead><tr><th>User</th><th>Relation</th><th>Object</th></tr></thead><tbody>{{range .Tuples}}<tr><td>{{.User}}</td><td class="relation">{{.Relation}}</td><td>{{.Object}}</td></tr>{{else}}<tr><td colspan="3" class="muted">tuple がありません</td></tr>{{end}}</tbody></table></div><div class="card model-card"><div class="card-head"><b>Authorization model</b></div>{{range .Model.Relations}}<div class="model-row"><code>{{.Type}}</code><span>{{.Name}}</span><small>{{.Expression}}</small></div>{{end}}</div></div></section></main>
+<header><div class="brand">✳ <strong>FGA LENS</strong></div><div class="store-bar"><form method="post" action="/stores"><input type="hidden" name="action" value="select-store"><select name="id" onchange="this.form.submit()"><option value="">Store を選択</option>{{range .Stores}}<option value="{{.ID}}" {{if eq .ID $.SelectedStoreID}}selected{{end}}>{{.Name}} · {{.ID}}</option>{{end}}</select></form><button class="button" type="button" onclick="document.querySelector('#store-create').showModal()">＋ Store</button>{{if .SelectedStoreID}}<form method="post" action="/stores" onsubmit="return confirm('この Store を削除しますか？')"><input type="hidden" name="action" value="delete-store"><input type="hidden" name="id" value="{{.SelectedStoreID}}"><button class="button danger" type="submit">削除</button></form>{{end}}</div><div class="status">OpenFGA / 最新モデル</div><a class="button dark" href="{{.RefreshURL}}">↻ Refresh</a></header>
+<dialog id="store-create"><form method="post" action="/stores"><input type="hidden" name="action" value="create-store"><h3>Store を作成</h3><label>Store 名<input name="name" required autofocus></label><button class="button primary" type="submit">作成</button><button class="button" type="button" onclick="this.closest('dialog').close()">キャンセル</button></form></dialog>
+<main><aside><div class="eyebrow">OPENFGA TUPLES</div><h1>認可関係を<br><span>可視化</span></h1><p class="muted">OpenFGA Store の tuple と最新 authorization model を読み込みます。</p><form method="get" action="/" id="filters"><label>Object<input name="object" value="{{.Object}}" placeholder="document:report"></label><label>Relation<input name="relation" value="{{.Relation}}" placeholder="viewer"></label><label>User<input name="user" value="{{.User}}" placeholder="user:alice / group:admins#member"></label><button class="button primary" type="submit">検索して表示 →</button></form><div class="settings"><b>自動更新</b><select id="refresh"><option value="0">無効</option><option value="10">10秒</option><option value="30" selected>30秒</option><option value="60">60秒</option></select></div><div class="legend"><b>表示モード</b><span><i class="blue"></i>tuple の主体 → 対象</span><span><i class="orange"></i>対象間の継承</span><span><i class="purple"></i>要素分解</span></div></aside><section class="content"><div class="heading"><div><div class="eyebrow">VISUAL MAP / RELATIONSHIP GRAPH</div><h2>アクセスの流れを見る</h2></div><div class="exports"><button class="button" id="svg">SVG</button><button class="button" id="png">PNG</button></div></div>{{if .Error}}<div class="error">{{.Error}}<span>入力内容は保持されています。</span></div>{{end}}<div class="stats"><div><small>TUPLES</small><strong>{{len .Tuples}}</strong></div><div><small>MODEL TYPES</small><strong>{{len .Model.Types}}</strong></div><div><small>MODEL RELATIONS</small><strong>{{len .Model.Relations}}</strong></div></div><div class="tabs"><button data-mode="tuple" class="active">主体 → 対象</button><button data-mode="model">継承モデル</button><button data-mode="parts">要素分解</button><button data-mode="all">統合ビュー</button></div><div class="card"><div class="card-head"><b id="summary">{{len .Tuples}} 件の tuple</b><span>更新: {{.UpdatedAt}}</span></div><div id="graph" class="graph"><div class="empty" id="empty">データがありません</div></div><div class="card-foot">モデル: {{.Model.ID}} · schema {{.Model.Schema}} · 最大 {{.PageSize}} 件</div></div><div class="below"><div class="card table-card"><div class="card-head"><b>取得した tuple</b>{{if .ContinuationToken}}<a href="{{.NextURL}}">次の {{.PageSize}} 件 →</a>{{end}}</div><table><thead><tr><th>User</th><th>Relation</th><th>Object</th><th></th></tr></thead><tbody>{{range .Tuples}}<tr><td>{{.User}}</td><td class="relation">{{.Relation}}</td><td>{{.Object}}</td><td><form method="post" action="/" onsubmit="return confirm('この tuple を削除しますか？')"><input type="hidden" name="action" value="delete-tuple"><input type="hidden" name="user" value="{{.User}}"><input type="hidden" name="relation" value="{{.Relation}}"><input type="hidden" name="object" value="{{.Object}}"><button class="button danger" type="submit">削除</button></form></td></tr>{{else}}<tr><td colspan="4" class="muted">tuple がありません</td></tr>{{end}}</tbody></table></div><div class="card model-card"><div class="card-head"><b>Authorization model</b></div>{{range .Model.Relations}}<div class="model-row"><code>{{.Type}}</code><span>{{.Name}}</span><small>{{.Expression}}</small></div>{{end}}</div></div><div class="admin-grid"><details class="card"><summary>Model 管理</summary><form method="post" action="/"><input type="hidden" name="action" value="create-model"><label>Authorization Model DSL<textarea name="model_dsl" rows="18">{{.ModelDSL}}</textarea></label><button class="button primary" type="submit">Model を登録</button></form></details><details class="card"><summary>tuple 管理</summary><form method="post" action="/"><input type="hidden" name="action" value="add-tuple"><div class="three"><label>User<input name="user" placeholder="user:alice"></label><label>Relation<input name="relation" placeholder="viewer"></label><label>Object<input name="object" placeholder="document:report"></label></div><button class="button primary" type="submit">tuple を追加</button></form><form method="post" action="/"><input type="hidden" name="action" value="add-tuples"><label>複数 tuple JSON<textarea name="tuple_json" rows="12">{{.TupleJSON}}</textarea></label><button class="button primary" type="submit">まとめて追加</button></form></details></div></section></main>
 <script>window.FGA={{js .TuplesJSON}};window.MODEL={{js .ModelJSON}};</script><script>{{.JS}}</script></body></html>{{end}}`
 
 const pageCSS = `:root{--ink:#17202b;--muted:#71808e;--line:#dce4e9;--paper:#f6f9fb;--blue:#2f7df6;--orange:#f08a55;--purple:#8d67d8;--navy:#142334}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:13px system-ui,sans-serif}header{height:68px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 30px}.brand{font-size:17px;letter-spacing:.12em;color:var(--blue)}.brand strong{color:var(--ink)}.status,.muted{color:var(--muted)}main{display:grid;grid-template-columns:300px 1fr;min-height:calc(100vh - 68px)}aside{background:#fff;border-right:1px solid var(--line);padding:32px 25px}.eyebrow,small{font-size:10px;letter-spacing:.14em;font-weight:800;color:#8c9aa6}h1{font-size:28px;line-height:1.15;margin:25px 0 12px}h1 span{color:var(--blue)}h2{font-size:29px;margin:10px 0 0}.muted{line-height:1.6}.content{padding:31px 35px;max-width:1400px;width:100%;margin:auto}.heading{display:flex;justify-content:space-between;align-items:end;margin-bottom:22px}form{margin-top:25px}label{display:block;color:#586a77;font-weight:700;font-size:11px;margin:14px 0}input,select{display:block;width:100%;border:1px solid #cdd8e0;border-radius:5px;padding:10px;margin-top:6px;font:12px monospace;color:var(--ink);background:#fff}.button{border:1px solid var(--line);background:#fff;border-radius:5px;padding:9px 13px;color:#657582;cursor:pointer;text-decoration:none;font-weight:700}.button.dark{background:var(--navy);border-color:var(--navy);color:#fff}.button.primary{width:100%;background:var(--blue);border-color:var(--blue);color:#fff;margin-top:10px}.settings{display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--line);margin-top:28px;padding-top:20px}.settings select{width:100px;margin:0}.legend{border-top:1px solid var(--line);margin-top:25px;padding-top:20px;color:var(--muted)}.legend b,.legend span{display:block;margin:11px 0}.legend i{display:inline-block;width:20px;border-top:3px solid;margin-right:8px}.legend i.orange{border-color:var(--orange)}.legend i.purple{border-color:var(--purple)}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:15px}.stats>div,.card{background:#fff;border:1px solid var(--line);border-radius:8px}.stats>div{padding:15px 17px}.stats strong{display:block;font:24px monospace;margin-top:6px}.tabs{display:flex;gap:4px;margin-bottom:10px}.tabs button{border:1px solid var(--line);background:#fff;padding:9px 13px;border-radius:5px;color:#667783;cursor:pointer}.tabs button.active{background:var(--navy);color:#fff}.card-head{height:50px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 17px}.card-head span{font-size:11px;color:var(--muted)}.graph{height:440px;position:relative;overflow:hidden;background-image:radial-gradient(#d8e1e6 1px,transparent 1px);background-size:22px 22px}.graph svg{width:100%;height:100%}.empty{position:absolute;inset:0;display:grid;place-items:center;color:var(--muted)}.card-foot{border-top:1px solid var(--line);padding:10px 17px;color:#87949e;font-size:11px}.below{display:grid;grid-template-columns:1.2fr .8fr;gap:13px;margin-top:13px}table{border-collapse:collapse;width:100%;font:12px monospace}th,td{text-align:left;padding:11px 17px;border-bottom:1px solid #edf1f3}th{color:#87949e;font:10px system-ui;letter-spacing:.1em}.relation{color:var(--blue)}.model-row{display:grid;grid-template-columns:1fr 1fr;gap:5px;padding:10px 17px;border-bottom:1px solid #edf1f3}.model-row code,.model-row small{font-family:monospace}.model-row small{grid-column:1/-1;color:var(--muted);font-size:10px}.error{background:#fff0ed;border:1px solid #f2b4a6;color:#a33d2b;padding:12px 15px;border-radius:6px;margin-bottom:15px}.error span{display:block;color:#8b6b66;font-size:11px;margin-top:5px}@media(max-width:900px){main{display:block}aside{border:0;border-bottom:1px solid var(--line)}.content{padding:24px 15px}.below{grid-template-columns:1fr}}@media(max-width:540px){header{padding:0 15px}.status{display:none}.heading{display:block}.exports{margin-top:15px}.stats{grid-template-columns:1fr}.tabs{overflow:auto}.graph{height:380px}}`
+
+const pageAdminCSS = `.store-bar{display:flex;align-items:center;gap:6px}.store-bar form{margin:0}.store-bar select{width:280px;margin:0}.danger{color:#b33b32;border-color:#f0c1bc}.admin-grid{display:grid;grid-template-columns:1fr 1fr;gap:13px;margin-top:13px}.admin-grid details{padding:0 17px 17px}.admin-grid summary{cursor:pointer;font-weight:700;padding:17px 0}.admin-grid form{margin-top:8px}.admin-grid textarea{display:block;width:100%;border:1px solid #cdd8e0;border-radius:5px;padding:10px;margin-top:6px;font:12px/1.5 monospace;color:var(--ink);background:#fff;resize:vertical}.three{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}dialog{border:1px solid var(--line);border-radius:8px;padding:20px}dialog::backdrop{background:#17202b55}@media(max-width:900px){.admin-grid{grid-template-columns:1fr}.store-bar select{width:180px}}`
 
 const pageJS = `(()=>{const graph=document.querySelector('#graph'),refresh=document.querySelector('#refresh'),form=document.querySelector('#filters');let timer;function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function draw(mode='tuple'){const tuples=window.FGA||[],model=window.MODEL||{},nodes=new Map(),edges=[];function node(id,kind){if(!nodes.has(id))nodes.set(id,{id,kind})}if(mode==='tuple'||mode==='all'){tuples.forEach(t=>{node(t.user,'user');node(t.object,'object');edges.push({a:t.user,b:t.object,label:t.relation,c:'blue'})})}if(mode==='model'||mode==='all'){(model.relations||[]).forEach((r,i)=>{const a=r.type+':'+r.name;node(a,'relation');if(r.expression.indexOf('from:')===0){node(r.type+':'+r.expression.slice(6).split(' → ')[0],'relation');edges.push({a,b:r.type+':'+r.expression.slice(6).split(' → ')[0],label:'継承',c:'orange'})}else if(r.expression.indexOf('computed:')===0){node(r.type+':'+r.expression.slice(10),'relation');edges.push({a,b:r.type+':'+r.expression.slice(10),label:'computed',c:'purple'})}})}if(mode==='parts'){tuples.forEach(t=>{const a='user='+t.user,b='relation='+t.relation,c='object='+t.object;node(a,'user');node(b,'relation');node(c,'object');edges.push({a,b,label:'',c:'purple'},{a:b,b:c,label:'',c:'purple'})})}if(!nodes.size){graph.innerHTML='<div class="empty">表示するデータがありません</div>';return}const arr=[...nodes.values()],w=graph.clientWidth||700,h=440,cx=w/2,cy=h/2,rx=Math.max(120,w*.35),ry=145;arr.forEach((n,i)=>{const a=arr.length===1?-Math.PI/2:i/arr.length*Math.PI*2-Math.PI/2;n.x=cx+Math.cos(a)*rx;n.y=cy+Math.sin(a)*ry});let svg='<svg viewBox="0 0 '+w+' '+h+'" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8z" fill="#2f7df6"/></marker></defs>';const by=new Map(arr.map(n=>[n.id,n]));edges.forEach(e=>{const a=by.get(e.a),b=by.get(e.b);if(!a||!b)return;svg+='<path d="M'+a.x+' '+a.y+' Q '+((a.x+b.x)/2)+' '+((a.y+b.y)/2-25)+' '+b.x+' '+b.y+'" fill="none" stroke="var(--'+e.c+')" stroke-width="2" marker-end="url(#arrow)"/><text x="'+((a.x+b.x)/2)+'" y="'+((a.y+b.y)/2-30)+'" text-anchor="middle" fill="#60717d" font-size="11">'+esc(e.label)+'</text>'});arr.forEach(n=>{const color=n.kind==='user'?'#2f7df6':n.kind==='object'?'#f08a55':'#8d67d8';svg+='<g><rect x="'+(n.x-70)+'" y="'+(n.y-22)+'" width="140" height="44" rx="6" fill="white" stroke="'+color+'" stroke-width="2"/><text x="'+n.x+'" y="'+(n.y+5)+'" text-anchor="middle" font-family="monospace" font-size="11">'+esc(n.id)+'</text></g>'});graph.innerHTML=svg+'</svg>'}document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));b.classList.add('active');draw(b.dataset.mode)});function setTimer(){clearInterval(timer);const seconds=Number(refresh.value);if(seconds)timer=setInterval(()=>form.submit(),seconds*1000)}refresh.onchange=setTimer;draw();setTimer();function download(type){const svg=graph.querySelector('svg');if(!svg)return;const data=new XMLSerializer().serializeToString(svg);if(type==='svg'){const a=document.createElement('a');a.href='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(data);a.download='fga-lens.svg';a.click()}else{const image=new Image;image.onload=()=>{const c=document.createElement('canvas');c.width=svg.viewBox.baseVal.width*2;c.height=svg.viewBox.baseVal.height*2;c.getContext('2d').drawImage(image,0,0,c.width,c.height);const a=document.createElement('a');a.href=c.toDataURL('image/png');a.download='fga-lens.png';a.click()};image.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(data)}}document.querySelector('#svg').onclick=()=>download('svg');document.querySelector('#png').onclick=()=>download('png')})()`
 
 const dynamicJS = `;(()=>{const host=document.querySelector('#graph'),W=900,H=520;let mode='tuple',zoom=1,pan={x:0,y:0},drag=null,simulation=0;const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));function makeGraph(){const tuples=window.FGA||[],model=window.MODEL||{},nodes=new Map(),edges=[];const add=(id,kind)=>{if(!nodes.has(id))nodes.set(id,{id,kind,x:W/2+(Math.random()-.5)*500,y:H/2+(Math.random()-.5)*260,vx:0,vy:0})};if(mode==='tuple'||mode==='all')tuples.forEach(t=>{add(t.user,'principal');add(t.object,'resource');edges.push({a:t.user,b:t.object,label:t.relation})});if(mode==='model'||mode==='all')(model.relations||[]).forEach(r=>{const a=r.type+':'+r.name;add(a,'relation');if((r.expression||'').indexOf('from:')===0){const b=r.type+':'+r.expression.slice(6).split(' → ')[0];add(b,'relation');edges.push({a,b,label:'継承'})}else if((r.expression||'').indexOf('computed:')===0){const b=r.type+':'+r.expression.slice(10);add(b,'relation');edges.push({a,b,label:'computed'})}});if(mode==='parts')tuples.forEach(t=>{const a='user='+t.user,b='relation='+t.relation,c='object='+t.object;add(a,'part');add(b,'part');add(c,'part');edges.push({a,b,label:''},{a:b,b:c,label:''})});return {nodes:[...nodes.values()],edges}}function draw(){const data=makeGraph();host.innerHTML='<svg viewBox="0 0 '+W+' '+H+'" aria-label="Interactive OpenFGA graph"><g id="viewport"></g></svg>';const svg=host.querySelector('svg'),view=host.querySelector('#viewport'),by=new Map(data.nodes.map(n=>[n.id,n])),lines=data.edges.map(e=>{const line=document.createElementNS('http://www.w3.org/2000/svg','line');line.setAttribute('stroke','#8b98a1');line.setAttribute('stroke-width','1.8');view.append(line);return {e,line}}),labels=data.edges.map(e=>{const text=document.createElementNS('http://www.w3.org/2000/svg','text');text.textContent=e.label;text.setAttribute('text-anchor','middle');text.setAttribute('fill','#60717d');text.setAttribute('font-size','11');view.append(text);return {e,text}}),nodeEls=data.nodes.map(n=>{const g=document.createElementNS('http://www.w3.org/2000/svg','g');g.classList.add('interactive-node');g.innerHTML='<rect x="-76" y="-24" width="152" height="48" rx="7" fill="#fff" stroke="#6f7d87" stroke-width="2"/><text x="0" y="5" text-anchor="middle" font-family="monospace" font-size="11">'+esc(n.id)+'</text>';g.addEventListener('pointerdown',e=>{e.stopPropagation();drag={node:n};g.setPointerCapture(e.pointerId)});g.addEventListener('pointermove',e=>{if(!drag||drag.node!==n)return;const r=svg.getBoundingClientRect();n.x=((e.clientX-r.left)/r.width*W-pan.x)/zoom;n.y=((e.clientY-r.top)/r.height*H-pan.y)/zoom;n.vx=n.vy=0;update()});g.addEventListener('pointerup',()=>{if(drag&&drag.node===n)drag=null});g.addEventListener('mouseenter',()=>g.classList.add('hot'));g.addEventListener('mouseleave',()=>g.classList.remove('hot'));g.setAttribute('transform','translate('+n.x+' '+n.y+')');view.append(g);return {n,g}});function update(){view.setAttribute('transform','translate('+pan.x+' '+pan.y+') scale('+zoom+')');nodeEls.forEach(x=>x.g.setAttribute('transform','translate('+x.n.x+' '+x.n.y+')'));lines.forEach(x=>{const a=by.get(x.e.a),b=by.get(x.e.b);if(a&&b){x.line.setAttribute('x1',a.x);x.line.setAttribute('y1',a.y);x.line.setAttribute('x2',b.x);x.line.setAttribute('y2',b.y)}});labels.forEach(x=>{const a=by.get(x.e.a),b=by.get(x.e.b);if(a&&b){x.text.setAttribute('x',(a.x+b.x)/2);x.text.setAttribute('y',(a.y+b.y)/2-8)}})}function tick(){let moving=false;data.nodes.forEach(n=>{n.vx+=(W/2-n.x)*.002;n.vy+=(H/2-n.y)*.002;data.nodes.forEach(m=>{if(n===m)return;const dx=n.x-m.x,dy=n.y-m.y,d2=dx*dx+dy*dy+80,norm=Math.sqrt(d2);n.vx+=dx/d2*180;n.vy+=dy/d2*180});n.vx*=.82;n.vy*=.82;n.x+=n.vx;n.y+=n.vy;n.x=Math.max(80,Math.min(W-80,n.x));n.y=Math.max(35,Math.min(H-35,n.y));if(Math.abs(n.vx)+Math.abs(n.vy)>.2)moving=true});update();if(moving&&simulation++<180)requestAnimationFrame(tick)}svg.addEventListener('pointerdown',e=>{if(e.target!==svg)return;drag={pan:{x:e.clientX,y:e.clientY},origin:{...pan}};svg.setPointerCapture(e.pointerId)});svg.addEventListener('pointermove',e=>{if(!drag||!drag.pan)return;pan.x=drag.origin.x+e.clientX-drag.pan.x;pan.y=drag.origin.y+e.clientY-drag.pan.y;update()});svg.addEventListener('pointerup',()=>drag=null);svg.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.45,Math.min(2.5,zoom+(e.deltaY<0?.1:-.1)));update()},{passive:false});svg.addEventListener('dblclick',()=>{pan={x:0,y:0};zoom=1;simulation=0;data.nodes.forEach(n=>{n.x=W/2+(Math.random()-.5)*500;n.y=H/2+(Math.random()-.5)*260});tick()});simulation=0;update();tick()}document.querySelectorAll('.tabs button').forEach(b=>b.addEventListener('click',()=>{mode=b.dataset.mode;draw()}));draw()})()`
 
 const pagePersistJS = `;(()=>{const key='fgalens.viewMode',buttons=document.querySelectorAll('.tabs button'),form=document.querySelector('#filters'),refresh=document.querySelector('#refresh');refresh.value='0';refresh.dispatchEvent(new Event('change'));const order=['user','relation','object'];[...form.querySelectorAll('label')].sort((a,b)=>order.indexOf(a.querySelector('input').name)-order.indexOf(b.querySelector('input').name)).forEach(label=>form.insertBefore(label,form.querySelector('button')));buttons.forEach(b=>b.addEventListener('click',()=>localStorage.setItem(key,b.dataset.mode)));const saved=localStorage.getItem(key);const button=[...buttons].find(b=>b.dataset.mode===saved);if(button&&!button.classList.contains('active'))button.click();const reset=document.createElement('a');reset.href='/';reset.className='button';reset.textContent='検索をリセット';reset.style.display='block';reset.style.textAlign='center';reset.style.marginTop='8px';form.append(reset);const dsl=document.createElement('div');dsl.className='card';dsl.style.marginTop='13px';dsl.innerHTML='<div class="card-head"><b>Authorization model DSL</b></div><pre style="margin:0;padding:17px;overflow:auto;font:12px/1.7 monospace;background:#132333;color:#d4e3ef">'+esc((window.MODEL&&window.MODEL.dsl)||'モデル DSL はありません')+'</pre>';document.querySelector('.content').append(dsl)})()`
+
+const adminJS = `;(()=>{if(window.MODEL&&window.MODEL.id)return;const block=document.querySelector('.admin-grid details:nth-child(2)');if(!block)return;block.querySelectorAll('input,textarea,button').forEach(x=>x.disabled=true);const note=document.createElement('p');note.className='muted';note.textContent='先に Authorization Model を登録してください。';block.append(note)})()`
