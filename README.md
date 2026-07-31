@@ -1,28 +1,74 @@
 # FGA Lens
 
-OpenFGA の Store に接続し、tuple と最新 authorization model をブラウザで可視化する Go サーバーです。
+FGA Lens is a Go web application for exploring OpenFGA authorization models and relationship tuples. It visualizes the latest model and tuples in a browser and provides basic Store, model, and tuple management.
 
-## 起動
+> This project was developed through vibe coding: an iterative, conversational workflow with AI-assisted implementation and review.
 
-必須環境変数を設定して実行します。
+[日本語版 / Japanese](README.ja.md)
+
+## Features
+
+- Visualize tuples and authorization-model relationships.
+- Filter tuples by object, relation, and user.
+- Run authorization checks and inspect relationship paths.
+- List, create, select, and delete OpenFGA Stores.
+- Create an Authorization Model from OpenFGA DSL.
+- Add tuples individually or in batches using a JSON array.
+- Delete individual tuples with confirmation.
+- Export the graph as SVG or PNG.
+
+## Requirements
+
+- Go 1.26 or newer
+- An OpenFGA API endpoint and authentication token
+
+## Run
 
 ```sh
 export OPENFGA_API_URL=https://api.openfga.example
-export OPENFGA_STORE_ID=01H...
 export OPENFGA_AUTH_TOKEN=...
 go run ./cmd/fgalens serve
 ```
 
-デフォルトでは `127.0.0.1:8080` で待ち受けます。待受先は環境変数または引数で変更できます。
+`OPENFGA_STORE_ID` is optional. Store selection uses this order:
+
+1. A valid Store selected in the browser session.
+2. `OPENFGA_STORE_ID`.
+3. The first Store returned by OpenFGA.
+
+If no Store exists, the UI guides you to create one. The selected Store is kept in a session cookie and is not included in the URL.
+
+The default listen address is `127.0.0.1:8080`:
 
 ```sh
 OPENFGA_VISUALIZER_ADDR=127.0.0.1:9090 go run ./cmd/fgalens serve
 go run ./cmd/fgalens serve --addr 127.0.0.1:9090
 ```
 
-`serve` は省略できるため、`go run ./cmd/fgalens` でも起動できます。
+The `serve` subcommand is optional, so `go run ./cmd/fgalens` also works.
 
-ブラウザで <http://127.0.0.1:8080> を開き、`object`、`relation`、`user` を任意に指定して検索します。1回の取得上限は1,000 tupleで、続きがあれば画面下部のリンクから取得できます。
+Open <http://127.0.0.1:8080> in a browser. Tuple searches accept `object`, `relation`, and `user` filters. A page contains up to 1,000 tuples; follow the link at the bottom for more results.
+
+## Managing Stores, Models, and Tuples
+
+The header contains a Store selector and Store creation button. Store names and IDs are shown together. Store deletion requires confirmation; deleting the selected Store switches to another available Store.
+
+The page also contains collapsed management sections:
+
+- **Model management** accepts the full OpenFGA DSL and immediately creates a new Authorization Model. A demo model is provided as the initial example.
+- **Tuple management** supports one tuple at a time and a JSON array for batch writes:
+
+  ```json
+  [
+    {
+      "user": "user:alice",
+      "relation": "viewer",
+      "object": "document:report"
+    }
+  ]
+  ```
+
+Tuple operations require an Authorization Model. Existing tuples can be deleted from the tuple table.
 
 ## Docker
 
@@ -30,30 +76,39 @@ go run ./cmd/fgalens serve --addr 127.0.0.1:9090
 docker build -t fgalens .
 docker run --rm -p 127.0.0.1:8080:8080 \
   -e OPENFGA_API_URL=https://api.openfga.example \
-  -e OPENFGA_STORE_ID=01H... \
   -e OPENFGA_AUTH_TOKEN=... \
   fgalens
 ```
 
-## Docker Compose で動作確認
+## Docker Compose Demo
 
-OpenFGA、サンプルデータ投入、FGA Lens をまとめて起動できます。OpenFGA はメモリストレージを使うため、停止するとデータは消えます。
+The Compose setup starts OpenFGA, imports the demo model and tuples, and starts FGA Lens:
 
 ```sh
 docker compose up --build -d
 ```
 
-ブラウザで <http://127.0.0.1:8080> を開いてください。サンプルの authorization model は `demo/store.fga.yaml` 内の OpenFGA DSL、tuple も同ファイルにあります。初期化には OpenFGA CLI の `store import` を使います。OpenFGA は Compose 内部ネットワークからのみアクセスします。
+Open <http://127.0.0.1:8080>. The demo model and tuples are defined in [`demo/store.fga.yaml`](demo/store.fga.yaml). OpenFGA uses in-memory storage in this setup, so data is lost when the services stop.
 
-Check の動作例:
+Example checks:
 
-- `user:alice` / `viewer` / `document:design` は、group userset と parent 経由で許可されます。
-- `user:alice` / `viewer` / `document:roadmap` は拒否され、起点側と対象側の到達領域が別色で表示されます。
+- `user:alice` / `viewer` / `document:design` is allowed through a group userset and parent relationship.
+- `user:alice` / `viewer` / `document:roadmap` is denied, with the reachable source and target regions shown separately.
 
-停止・データ削除:
+Stop the demo and remove its data:
 
 ```sh
 docker compose down -v
 ```
 
-トークンはサーバー側だけで保持し、ブラウザには渡しません。認証機能は持たないため、公開ネットワークで使う場合はリバースプロキシなどで保護してください。
+## Security
+
+The OpenFGA token stays on the server and is never sent to the browser. FGA Lens does not provide user authentication or authorization; anyone who can access the application can manage Stores, models, and tuples. Protect it with a reverse proxy or another access-control layer before exposing it to an untrusted network.
+
+## Development
+
+```sh
+make fmt
+go test ./...
+go vet ./...
+```
